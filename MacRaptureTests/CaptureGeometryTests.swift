@@ -148,4 +148,87 @@ final class CaptureGeometryTests: XCTestCase {
         XCTAssertFalse(controller.shouldCascadeWindows)
         XCTAssertEqual(controller.captured.image.width, 400)
     }
+
+    private func opacityTestController(number: Int = 1) -> ImageWindowController {
+        let original = image(width: 80, height: 60,
+            top: NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1),
+            bottom: NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+        return ImageWindowController(captured: CapturedImage(image: original,
+            pointSize: CGSize(width: 40, height: 30)), number: number)
+    }
+
+    private func scrollEvent(vertical: Int32, horizontal: Int32 = 0,
+                             precise: Bool, momentum: Bool = false) throws -> NSEvent {
+        // Construct unit-test events only; never post input to the OS.
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil,
+            units: precise ? .pixel : .line, wheelCount: 2,
+            wheel1: vertical, wheel2: horizontal, wheel3: 0))
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
+        if momentum {
+            event.setIntegerValueField(.scrollWheelEventMomentumPhase,
+                value: 2) // kCGMomentumScrollPhaseContinue in CGEventTypes.h
+        }
+        return try XCTUnwrap(NSEvent(cgEvent: event))
+    }
+
+    func testScrollChangesOnlyImageWindowUnderPointer() throws {
+        let first = opacityTestController()
+        let second = opacityTestController(number: 2)
+        defer { first.close(); second.close() }
+        let window = try XCTUnwrap(first.window)
+        window.alphaValue = 0.6
+        let view = try XCTUnwrap(window.contentView as? ImageView)
+        let down = try scrollEvent(vertical: -1, precise: false)
+        view.scrollWheel(with: down)
+        XCTAssertLessThan(window.alphaValue, 0.6)
+        XCTAssertEqual(second.window?.alphaValue, 1)
+        view.scrollWheel(with: try scrollEvent(vertical: 1, precise: false))
+        XCTAssertEqual(window.alphaValue, 0.6, accuracy: 0.0001)
+    }
+
+    func testTrackpadScrollIsSmoothAndLeavesExportedImageUnchanged() throws {
+        let controller = opacityTestController()
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView as? ImageView)
+        let before = try ImageSaveService.pngData(controller.captured.image)
+        window.alphaValue = 0.6
+        let event = try scrollEvent(vertical: -25, precise: true)
+        XCTAssertTrue(event.hasPreciseScrollingDeltas)
+        view.scrollWheel(with: event)
+        XCTAssertEqual(window.alphaValue, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(try ImageSaveService.pngData(controller.captured.image), before)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        ClipboardService.copy(controller.captured.image, to: pasteboard)
+        XCTAssertEqual(pasteboard.data(forType: .png), before)
+    }
+
+    func testOpacityBoundsAndImmediateDirectionReversal() throws {
+        let controller = opacityTestController()
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        controller.adjustOpacity(by: -1000, precise: false)
+        XCTAssertEqual(window.alphaValue, 0.2, accuracy: 0.0001)
+        controller.adjustOpacity(by: 1, precise: false)
+        XCTAssertEqual(window.alphaValue, 0.25, accuracy: 0.0001)
+        controller.adjustOpacity(by: 1000, precise: true)
+        XCTAssertEqual(window.alphaValue, 1, accuracy: 0.0001)
+        controller.adjustOpacity(by: -1, precise: false)
+        XCTAssertEqual(window.alphaValue, 0.95, accuracy: 0.0001)
+    }
+
+    func testHorizontalAndInertialScrollDoNotChangeOpacity() throws {
+        let controller = opacityTestController()
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView as? ImageView)
+        window.alphaValue = 0.6
+        view.scrollWheel(with: try scrollEvent(vertical: 0, horizontal: 25, precise: true))
+        XCTAssertEqual(window.alphaValue, 0.6, accuracy: 0.0001)
+        let momentum = try scrollEvent(vertical: -25, precise: true, momentum: true)
+        XCTAssertFalse(momentum.momentumPhase.isEmpty)
+        view.scrollWheel(with: momentum)
+        XCTAssertEqual(window.alphaValue, 0.6, accuracy: 0.0001)
+    }
 }

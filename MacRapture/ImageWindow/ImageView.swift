@@ -5,6 +5,13 @@ final class ImageView: NSView {
     init(image: CGImage) { original = image; super.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     override var acceptsFirstResponder: Bool { true }
+    override func scrollWheel(with event: NSEvent) {
+        // A two-finger trackpad scroll arrives through the same responder method.
+        // Ignore inertial scrolling so opacity stops changing when fingers lift.
+        guard event.momentumPhase.isEmpty else { return }
+        (window?.windowController as? ImageWindowController)?.adjustOpacity(
+            by: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
+    }
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if event.charactersIgnoringModifiers?.lowercased() == "c", modifiers == .control || modifiers == .command {

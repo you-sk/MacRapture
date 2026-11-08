@@ -53,6 +53,12 @@ final class ImageWindowController: NSWindowController, NSWindowDelegate, NSMenuI
         window.makeFirstResponder(window.contentView)
     }
     @objc func copyImage(_ sender: Any?) { ClipboardService.copy(captured.image) }
+    func adjustOpacity(by delta: CGFloat, precise: Bool) {
+        guard let window, delta.isFinite, delta != 0 else { return }
+        // Wheel deltas are in lines; precise trackpad deltas are in points.
+        let sensitivity: CGFloat = precise ? 0.004 : 0.05
+        window.alphaValue = min(1, max(0.2, window.alphaValue + delta * sensitivity))
+    }
     @objc func saveImage(_ sender: Any?) {
         guard let window else { return }
         ImageSaveService.save(captured.image, title: window.title, window: window)
