@@ -231,4 +231,296 @@ final class CaptureGeometryTests: XCTestCase {
         view.scrollWheel(with: momentum)
         XCTAssertEqual(window.alphaValue, 0.6, accuracy: 0.0001)
     }
+
+    func testSelectionTakesMainAndKeyRolesFromExistingImage() async throws {
+        let existing = opacityTestController()
+        let imageWindow = try XCTUnwrap(existing.window)
+        existing.showWindow(nil)
+        imageWindow.makeKeyAndOrderFront(nil)
+        imageWindow.makeMain()
+        let selection = SelectionWindow(frame: CGRect(x: 100, y: 100, width: 300, height: 200))
+        defer { selection.close(); existing.close() }
+        selection.makeKeyAndOrderFront(nil)
+        selection.makeMain()
+        NSApp.activate()
+        // Activation and key-window notifications are delivered asynchronously.
+        for _ in 0..<100 {
+            if selection.isKeyWindow && selection.isMainWindow { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard NSApp.isActive else {
+            throw XCTSkip("The test host was not allowed to activate in this GUI session")
+        }
+        XCTAssertTrue(selection.isKeyWindow)
+        XCTAssertTrue(selection.isMainWindow)
+        XCTAssertFalse(imageWindow.isKeyWindow)
+        XCTAssertFalse(imageWindow.isMainWindow)
+        XCTAssertTrue(imageWindow.isVisible)
+    }
+
+    func testStackRestorationPreservesInterleavedImagesAndOtherWindows() {
+        let snapshot = WindowStackSnapshot(frontToBack: [10, 20, 30, 40])
+        XCTAssertEqual(snapshot.placements(for: [20, 40], stillVisible: [10, 20, 30, 40]), [
+            .init(window: 20, mode: .below, anchor: 10),
+            .init(window: 40, mode: .below, anchor: 30)
+        ])
+    }
+
+    func testStackRestorationSkipsClosedAnchorsAndMinimizedImages() {
+        let snapshot = WindowStackSnapshot(frontToBack: [10, 20, 30, 40])
+        XCTAssertEqual(snapshot.placements(for: [20, 40], stillVisible: [20, 30]), [
+            .init(window: 20, mode: .above, anchor: 30)
+        ])
+        XCTAssertTrue(snapshot.placements(for: [99], stillVisible: [99]).isEmpty)
+    }
+
+    func testStackRestorationHandlesMultipleAdjacentImages() {
+        let snapshot = WindowStackSnapshot(frontToBack: [10, 20, 30, 40])
+        XCTAssertEqual(snapshot.placements(for: [20, 30], stillVisible: [10, 20, 30, 40]), [
+            .init(window: 20, mode: .below, anchor: 10),
+            .init(window: 30, mode: .below, anchor: 20)
+        ])
+    }
+
+    func testRaisedImageReturnsBetweenCoveringAndBackgroundWindows() throws {
+        let imageController = opacityTestController()
+        let imageWindow = try XCTUnwrap(imageController.window)
+        let background = NSWindow(contentRect: CGRect(x: 100, y: 100, width: 200, height: 150),
+            styleMask: .titled, backing: .buffered, defer: false)
+        let covering = NSWindow(contentRect: background.frame, styleMask: .titled, backing: .buffered, defer: false)
+        background.isReleasedWhenClosed = false
+        covering.isReleasedWhenClosed = false
+        defer { covering.close(); imageController.close(); background.close() }
+        background.orderFrontRegardless()
+        imageWindow.orderFrontRegardless()
+        covering.orderFrontRegardless()
+        let snapshot = WindowStackSnapshot.capture()
+        imageWindow.orderFrontRegardless() // Model the unwanted Dock promotion.
+        snapshot.restore([imageWindow])
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        let imageIndex = try XCTUnwrap(order.firstIndex(of: imageWindow.windowNumber))
+        let coveringIndex = try XCTUnwrap(order.firstIndex(of: covering.windowNumber))
+        let backgroundIndex = try XCTUnwrap(order.firstIndex(of: background.windowNumber))
+        XCTAssertLessThan(coveringIndex, imageIndex)
+        XCTAssertLessThan(imageIndex, backgroundIndex)
+        XCTAssertTrue(imageWindow.isVisible)
+    }
+
+    func testRevealAllRestoresHiddenCaptures() throws {
+        let coordinator = CaptureCoordinator()
+        let source = opacityTestController().captured
+        coordinator.showImage(source)
+        coordinator.showImage(source)
+        let controllers = Array(coordinator.imageWindows.values)
+        defer { controllers.forEach { $0.close() } }
+        let first = try XCTUnwrap(controllers[0].window)
+        let hidden = try XCTUnwrap(controllers[1].window)
+        first.orderOut(nil)
+        hidden.orderOut(nil)
+        XCTAssertFalse(first.isVisible)
+        XCTAssertFalse(hidden.isVisible)
+        coordinator.revealAllImages()
+        XCTAssertTrue(first.isVisible)
+        XCTAssertTrue(hidden.isVisible)
+        XCTAssertEqual(coordinator.imageWindows.count, 2)
+        XCTAssertFalse(coordinator.isCapturing)
+    }
+
+    func testRevealAllRestoresMinimizedCapture() async throws {
+        let coordinator = CaptureCoordinator()
+        coordinator.showImage(opacityTestController().captured)
+        let controller = try XCTUnwrap(coordinator.imageWindows.values.first)
+        let window = try XCTUnwrap(controller.window)
+        defer { controller.close() }
+        window.miniaturize(nil)
+        for _ in 0..<50 {
+            if window.isMiniaturized { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard window.isMiniaturized else {
+            throw XCTSkip("The GUI session did not allow the test window to minimize")
+        }
+        coordinator.revealAllImages()
+        for _ in 0..<50 {
+            if !window.isMiniaturized && window.isVisible { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(window.isMiniaturized)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(coordinator.imageWindows.count, 1)
+    }
+
+    func testImageCanBeRestoredBehindAnotherApplicationsWindow() throws {
+        let metadata = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let process = ProcessInfo.processInfo.processIdentifier
+        let externalNumber = metadata.first {
+            ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 &&
+            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != process
+        }?[kCGWindowNumber as String] as? NSNumber
+        guard let externalNumber else { throw XCTSkip("No other application's window is available") }
+        let controller = opacityTestController()
+        let window = try XCTUnwrap(controller.window)
+        defer { controller.close() }
+        window.orderFrontRegardless()
+        let snapshot = WindowStackSnapshot(frontToBack: [externalNumber.intValue, window.windowNumber])
+        snapshot.restore([window])
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        let externalIndex = try XCTUnwrap(order.firstIndex(of: externalNumber.intValue))
+        let imageIndex = try XCTUnwrap(order.firstIndex(of: window.windowNumber))
+        XCTAssertLessThan(externalIndex, imageIndex)
+    }
+
+    func testDockMenuRevealsCapturesWithoutStartingCapture() throws {
+        let delegate = AppDelegate()
+        let menu = try XCTUnwrap(delegate.applicationDockMenu(NSApp))
+        let item = try XCTUnwrap(menu.items.first)
+        XCTAssertEqual(item.title, "すべてのキャプチャを表示")
+        XCTAssertTrue(item.target === delegate)
+        XCTAssertEqual(item.action, #selector(AppDelegate.revealAllCaptures(_:)))
+        XCTAssertFalse(delegate.validateMenuItem(item))
+        let source = opacityTestController().captured
+        delegate.coordinator.showImage(source)
+        let controller = try XCTUnwrap(delegate.coordinator.imageWindows.values.first)
+        defer { controller.close() }
+        XCTAssertTrue(delegate.validateMenuItem(item))
+        delegate.revealAllCaptures(nil)
+        XCTAssertFalse(delegate.coordinator.isCapturing)
+        XCTAssertEqual(delegate.coordinator.imageWindows.count, 1)
+    }
+
+    private func selectionCompletionFixture() throws -> (coordinator: CaptureCoordinator,
+        original: ImageWindowController, covering: NSWindow, snapshot: DisplaySnapshot) {
+        let coordinator = CaptureCoordinator()
+        let original = coordinator.showImage(opacityTestController().captured)
+        let imageWindow = try XCTUnwrap(original.window)
+        let covering = NSWindow(contentRect: imageWindow.frame, styleMask: .titled,
+                                backing: .buffered, defer: false)
+        covering.isReleasedWhenClosed = false
+        imageWindow.orderFrontRegardless()
+        covering.orderFrontRegardless()
+        let order = WindowStackSnapshot.capture()
+        let snapshot = DisplaySnapshot(frame: CGRect(x: 100, y: 100, width: 300, height: 200),
+            image: image(width: 600, height: 400,
+                top: NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1),
+                bottom: NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)))
+        coordinator.presentSelection(snapshots: [snapshot], preserving: order)
+        return (coordinator, original, covering, snapshot)
+    }
+
+    private func nextMainQueueTurn() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    func testCompletingSelectionLeavesOldImageBehindAndOnlyNewImageInFront() async throws {
+        let fixture = try selectionCompletionFixture()
+        let coordinator = fixture.coordinator
+        let oldWindow = try XCTUnwrap(fixture.original.window)
+        defer {
+            coordinator.completeSelection(nil, snapshots: [])
+            Array(coordinator.imageWindows.values).forEach { $0.close() }
+            fixture.covering.close()
+        }
+        // Model both immediate and deferred promotion when the overlay closes.
+        oldWindow.orderFrontRegardless()
+        DispatchQueue.main.async { oldWindow.orderFrontRegardless() }
+        coordinator.completeSelection(CGRect(x: 120, y: 120, width: 100, height: 60),
+                                      snapshots: [fixture.snapshot])
+        await nextMainQueueTurn()
+        XCTAssertEqual(coordinator.imageWindows.count, 2)
+        let newImage = try XCTUnwrap(coordinator.imageWindows.values.first { $0 !== fixture.original })
+        let newWindow = try XCTUnwrap(newImage.window)
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        let oldIndex = try XCTUnwrap(order.firstIndex(of: oldWindow.windowNumber))
+        let coverIndex = try XCTUnwrap(order.firstIndex(of: fixture.covering.windowNumber))
+        let newIndex = try XCTUnwrap(order.firstIndex(of: newWindow.windowNumber))
+        XCTAssertLessThan(newIndex, coverIndex)
+        XCTAssertLessThan(coverIndex, oldIndex)
+        XCTAssertFalse(coordinator.isCapturing)
+        XCTAssertEqual(newImage.captured.image.width, 200)
+    }
+
+    func testCancellingSelectionRestoresExistingImageStackAfterOverlayCloses() async throws {
+        let fixture = try selectionCompletionFixture()
+        let coordinator = fixture.coordinator
+        let oldWindow = try XCTUnwrap(fixture.original.window)
+        defer { fixture.original.close(); fixture.covering.close() }
+        oldWindow.orderFrontRegardless()
+        DispatchQueue.main.async { oldWindow.orderFrontRegardless() }
+        coordinator.completeSelection(nil, snapshots: [])
+        await nextMainQueueTurn()
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: fixture.covering.windowNumber)),
+                          try XCTUnwrap(order.firstIndex(of: oldWindow.windowNumber)))
+        XCTAssertEqual(coordinator.imageWindows.count, 1)
+        XCTAssertFalse(coordinator.isCapturing)
+    }
+
+    func testRevealAllAfterSelectionIsNotUndoneByDeferredStackRestore() async throws {
+        let fixture = try selectionCompletionFixture()
+        let coordinator = fixture.coordinator
+        let oldWindow = try XCTUnwrap(fixture.original.window)
+        defer { fixture.original.close(); fixture.covering.close() }
+        coordinator.completeSelection(nil, snapshots: [])
+        coordinator.revealAllImages()
+        await nextMainQueueTurn()
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: oldWindow.windowNumber)),
+                          try XCTUnwrap(order.firstIndex(of: fixture.covering.windowNumber)))
+    }
+
+    func testVisibleFrontImageAndCoveredImageKeepDifferentPositions() throws {
+        let coordinator = CaptureCoordinator()
+        let old = coordinator.showImage(opacityTestController().captured)
+        let oldWindow = try XCTUnwrap(old.window)
+        let covering = NSWindow(contentRect: oldWindow.frame, styleMask: .titled,
+                                backing: .buffered, defer: false)
+        covering.isReleasedWhenClosed = false
+        covering.orderFrontRegardless()
+        let front = coordinator.showImage(opacityTestController().captured)
+        let frontWindow = try XCTUnwrap(front.window)
+        defer { old.close(); front.close(); covering.close() }
+        let baseline = WindowStackSnapshot.capture()
+        oldWindow.orderFrontRegardless() // Dock raises an image that had been covered.
+        baseline.restore([oldWindow, frontWindow])
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        let coverIndex = try XCTUnwrap(order.firstIndex(of: covering.windowNumber))
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: frontWindow.windowNumber)), coverIndex)
+        XCTAssertLessThan(coverIndex, try XCTUnwrap(order.firstIndex(of: oldWindow.windowNumber)))
+    }
+
+    func testNewCaptureInvalidatesStaleDockActivationOrder() throws {
+        let delegate = AppDelegate()
+        let old = delegate.coordinator.showImage(opacityTestController().captured)
+        let oldWindow = try XCTUnwrap(old.window)
+        let covering = NSWindow(contentRect: oldWindow.frame, styleMask: .titled,
+                                backing: .buffered, defer: false)
+        covering.isReleasedWhenClosed = false
+        covering.orderFrontRegardless()
+        delegate.applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification, object: NSApp))
+        delegate.applicationWillBecomeActive(Notification(name: NSApplication.willBecomeActiveNotification, object: NSApp))
+        let newest = delegate.coordinator.showImage(opacityTestController().captured)
+        let newWindow = try XCTUnwrap(newest.window)
+        defer { old.close(); newest.close(); covering.close() }
+        let baseline = delegate.takeDockCaptureOrder()
+        XCTAssertTrue(baseline.frontToBack.contains(newWindow.windowNumber))
+        baseline.restore([oldWindow, newWindow])
+        let order = try XCTUnwrap(NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue))
+        let coverIndex = try XCTUnwrap(order.firstIndex(of: covering.windowNumber))
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: newWindow.windowNumber)), coverIndex)
+        XCTAssertLessThan(coverIndex, try XCTUnwrap(order.firstIndex(of: oldWindow.windowNumber)))
+    }
+
+    func testStackSnapshotExcludesHighLevelSelectionAndSystemWindows() throws {
+        let image = opacityTestController()
+        let imageWindow = try XCTUnwrap(image.window)
+        let overlay = SelectionWindow(frame: CGRect(x: 100, y: 100, width: 200, height: 150))
+        defer { overlay.close(); image.close() }
+        imageWindow.orderFrontRegardless()
+        overlay.orderFrontRegardless()
+        let baseline = WindowStackSnapshot.capture()
+        XCTAssertTrue(baseline.frontToBack.contains(imageWindow.windowNumber))
+        XCTAssertFalse(baseline.frontToBack.contains(overlay.windowNumber))
+    }
 }
